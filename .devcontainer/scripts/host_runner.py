@@ -76,9 +76,14 @@ REQUEST_ARGV_EXPECTATION = "a JSON array of strings"
 REQUEST_CWD_EXPECTATION = "a non-empty string"
 REQUEST_ENV_EXPECTATION = "a JSON object"
 HOST_RUNNER_DTS_EXECUTABLE = "dts"
+UNITY_DEVEL_COMMANDS = (
+    ("matrix", "devel", "check"),
+    ("matrix", "devel", "build"),
+)
 ALLOWED_DELEGATED_DTS_COMMANDS = (
     ("matrix", "run"),
     ("matrix", "capture"),
+    *UNITY_DEVEL_COMMANDS,
     ("init_sd_card",),
     ("sd_card", "init"),
     ("sd_card", "update"),
@@ -440,7 +445,7 @@ def unexpected_request_artifact_suffix_error(
     return request_queue_path_error(message)
 
 
-class HostCommandNotFoundError(SystemExit):
+class HostCommandNotFoundError(ValueError):
 
     def __init__(self) -> None:
         message = "Could not find the 'dts' executable on the host PATH."
@@ -505,7 +510,7 @@ class RequestWatcherStatus:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Accept native Duckietown GUI launch requests from the dev "
+            "Accept permitted Duckietown requests from the dev "
             "container and run them on the host."
         ),
     )
@@ -1800,6 +1805,39 @@ def sanitize_matrix_run_argv(  # noqa: C901, PLR0912, PLR0915
     return sanitized
 
 
+def unity_devel_command(
+    command: tuple[str, ...], argv: list[str], cwd: str,
+) -> list[str]:
+    if (
+        len(argv) < 4
+        or argv[0] != "--expected-commit"
+        or argv[2] != "--workspace-probe"
+    ):
+        message = "Unity delegation requires an expected commit and a checkout marker."
+        raise delegated_argument_error(message)
+    commit, probe = argv[1], argv[3]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        message = "--expected-commit must be a full lowercase Git commit SHA."
+        raise delegated_argument_error(message)
+    if not re.fullmatch(r"dts-unity-[a-z0-9_-]{1,64}", probe):
+        message = "--workspace-probe is not a valid checkout marker."
+        raise delegated_argument_error(message)
+
+    path = PurePosixPath(cwd)
+    if (
+        path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts
+        or "\x00" in cwd or str(path) != cwd
+    ):
+        message = f"Unity delegation requires an absolute container checkout path, not {cwd!r}."
+        raise delegated_argument_error(message)
+
+    return [
+        sys.executable, "-I", str(SCRIPT_DIR / "unity_staging.py"),
+        "run", cwd, probe, commit, delegated_command_key(command)[-1],
+        resolve_dts_executable(), *command, *argv[4:],
+    ]
+
+
 def sanitize_delegated_command_argv(
     command: tuple[str, ...],
     argv: list[str],
@@ -2032,12 +2070,17 @@ def parse_request_payload(
         raise RequestFieldTypeError(REQUEST_ENV_FIELD, REQUEST_ENV_EXPECTATION)
 
     command_path = validate_delegated_command_path(command)
+    command_key = delegated_command_key(command_path)
+    child_env = build_child_environment(forwarded_env)
+    if command_key in UNITY_DEVEL_COMMANDS:
+        command_list = unity_devel_command(command_path, argv, cwd)
+        return command_list, config.host_root, child_env, False
+
     host_cwd = map_container_path(cwd, config.container_root, config.host_root)
     host_cwd_path = Path(host_cwd)
     if not host_cwd_path.is_dir():
         raise HostWorkingDirectoryError(host_cwd)
 
-    child_env = build_child_environment(forwarded_env)
     mapped_argv = sanitize_delegated_command_argv(
         command_path,
         argv,
@@ -2056,7 +2099,7 @@ def parse_request_payload(
         child_env[HOST_RUNNER_TRACE_OUTPUT_ENV] = prepare_trace_output(
             mapped_argv, config, request_id,
         )
-    command_list = [config.dts_executable, *command_path, *mapped_argv]
+    command_list = [resolve_dts_executable(), *command_path, *mapped_argv]
     emit_launch_context = "--verbose" in mapped_argv or "-vv" in mapped_argv
     return command_list, host_cwd, child_env, emit_launch_context
 
@@ -2728,8 +2771,6 @@ def main() -> int:
     is_loopback_listener = args.listen_host in LOOPBACK_LISTEN_HOSTS
     if args.token is None and not is_loopback_listener:
         raise ListenerConfigurationError
-
-    args.dts_executable = resolve_dts_executable()
 
     if args.requests_dir is not None:
         requests_dir_path = Path(args.requests_dir)
