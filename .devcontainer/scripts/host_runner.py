@@ -10,6 +10,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -76,9 +77,14 @@ REQUEST_ARGV_EXPECTATION = "a JSON array of strings"
 REQUEST_CWD_EXPECTATION = "a non-empty string"
 REQUEST_ENV_EXPECTATION = "a JSON object"
 HOST_RUNNER_DTS_EXECUTABLE = "dts"
+UNITY_DEVEL_COMMANDS = (
+    ("matrix", "devel", "check"),
+    ("matrix", "devel", "build"),
+)
 ALLOWED_DELEGATED_DTS_COMMANDS = (
     ("matrix", "run"),
     ("matrix", "capture"),
+    *UNITY_DEVEL_COMMANDS,
     ("init_sd_card",),
     ("sd_card", "init"),
     ("sd_card", "update"),
@@ -271,25 +277,27 @@ class ForkedPtyProcess:
     def __init__(self, pid: int) -> None:
         self.pid = pid
         self._return_code: int | None = None
+        self._wait_lock = threading.Lock()
 
     def poll(self) -> int | None:
-        if self._return_code is not None:
+        with self._wait_lock:
+            if self._return_code is None:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid != 0:
+                    self._return_code = wait_status_to_return_code(status)
             return self._return_code
-        pid, status = os.waitpid(self.pid, os.WNOHANG)
-        if pid == 0:
-            return None
-        self._return_code = wait_status_to_return_code(status)
-        return self._return_code
 
     def wait(self) -> int:
-        if self._return_code is not None:
+        with self._wait_lock:
+            if self._return_code is None:
+                _, status = os.waitpid(self.pid, 0)
+                self._return_code = wait_status_to_return_code(status)
             return self._return_code
-        _, status = os.waitpid(self.pid, 0)
-        self._return_code = wait_status_to_return_code(status)
-        return self._return_code
 
     def send_signal(self, signal_number: int) -> None:
-        os.kill(self.pid, signal_number)
+        with self._wait_lock:
+            if self._return_code is None:
+                os.kill(self.pid, signal_number)
 
     def terminate(self) -> None:
         self.send_signal(signal.SIGTERM)
@@ -440,7 +448,7 @@ def unexpected_request_artifact_suffix_error(
     return request_queue_path_error(message)
 
 
-class HostCommandNotFoundError(SystemExit):
+class HostCommandNotFoundError(ValueError):
 
     def __init__(self) -> None:
         message = "Could not find the 'dts' executable on the host PATH."
@@ -505,7 +513,7 @@ class RequestWatcherStatus:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Accept native Duckietown GUI launch requests from the dev "
+            "Accept permitted Duckietown requests from the dev "
             "container and run them on the host."
         ),
     )
@@ -672,6 +680,11 @@ def stream_has_data_ready(
     except (OSError, ValueError):
         return False
     return bool(readable)
+
+
+def http_client_disconnected(connection: socket.socket) -> bool:
+    readable, _, _ = select.select([connection], [], [], 0)
+    return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
 
 
 def validate_single_line_text(value: str, *, option_name: str) -> str:
@@ -1800,6 +1813,83 @@ def sanitize_matrix_run_argv(  # noqa: C901, PLR0912, PLR0915
     return sanitized
 
 
+def split_unity_staging_args(
+    operation: str, args: list[str],
+) -> tuple[list[str], list[str]]:
+    staging_args = []
+    if args and (
+        args[0] == "--build-to-probe" or args[0].startswith("--host-output=")
+    ):
+        flag = args[0]
+        if operation != "build":
+            option_name = flag.partition("=")[0]
+            raise option_not_permitted_error(option_name)
+        staging_args.append(flag)
+        if (
+            flag.startswith("--host-output=")
+            and len(args) > 1
+            and args[1].startswith("--replace-host-output=")
+        ):
+            staging_args.append(args[1])
+    build_args = args[len(staging_args):]
+    for arg in build_args:
+        option_name = arg.partition("=")[0]
+        if option_name in {
+            "--output", "--host-output", "--build-to-probe",
+            "--probe-host-output", "--replace-host-output",
+        }:
+            raise option_not_permitted_error(option_name)
+    return staging_args, build_args
+
+
+def unity_devel_command(
+    command: tuple[str, ...], argv: list[str], cwd: str,
+) -> list[str]:
+    if (
+        len(argv) < 4
+        or argv[0] != "--expected-commit"
+        or argv[2] != "--workspace-probe"
+    ):
+        message = "Unity delegation requires an expected commit and a checkout marker."
+        raise delegated_argument_error(message)
+    commit, probe = argv[1], argv[3]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        message = "--expected-commit must be a full lowercase Git commit SHA."
+        raise delegated_argument_error(message)
+    if not re.fullmatch(r"dts-unity-[a-z0-9_-]{1,64}", probe):
+        message = "--workspace-probe is not a valid checkout marker."
+        raise delegated_argument_error(message)
+
+    path = PurePosixPath(cwd)
+    if (
+        path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts
+        or "\x00" in cwd or str(path) != cwd
+    ):
+        message = f"Unity delegation requires an absolute container checkout path, not {cwd!r}."
+        raise delegated_argument_error(message)
+
+    operation = delegated_command_key(command)[-1]
+    args = argv[4:]
+    staging = [sys.executable, "-I", str(SCRIPT_DIR / "unity_staging.py")]
+    option = "--probe-host-output"
+    if args and args[0].startswith(f"{option}="):
+        if operation != "build":
+            raise option_not_permitted_error(option)
+        if len(args) != 1:
+            detail = "--probe-host-output does not take Unity arguments"
+            raise invalid_delegated_arguments_error(command, detail)
+        return [
+            *staging, "probe-host-output", "--",
+            args[0].partition("=")[2],
+        ]
+
+    staging_args, build_args = split_unity_staging_args(operation, args)
+    return [
+        *staging, "run", *staging_args, cwd, probe, commit, operation,
+        resolve_dts_executable(), *command, *build_args,
+    ]
+
+
 def sanitize_delegated_command_argv(
     command: tuple[str, ...],
     argv: list[str],
@@ -2032,12 +2122,17 @@ def parse_request_payload(
         raise RequestFieldTypeError(REQUEST_ENV_FIELD, REQUEST_ENV_EXPECTATION)
 
     command_path = validate_delegated_command_path(command)
+    command_key = delegated_command_key(command_path)
+    child_env = build_child_environment(forwarded_env)
+    if command_key in UNITY_DEVEL_COMMANDS:
+        command_list = unity_devel_command(command_path, argv, cwd)
+        return command_list, config.host_root, child_env, False
+
     host_cwd = map_container_path(cwd, config.container_root, config.host_root)
     host_cwd_path = Path(host_cwd)
     if not host_cwd_path.is_dir():
         raise HostWorkingDirectoryError(host_cwd)
 
-    child_env = build_child_environment(forwarded_env)
     mapped_argv = sanitize_delegated_command_argv(
         command_path,
         argv,
@@ -2056,7 +2151,7 @@ def parse_request_payload(
         child_env[HOST_RUNNER_TRACE_OUTPUT_ENV] = prepare_trace_output(
             mapped_argv, config, request_id,
         )
-    command_list = [config.dts_executable, *command_path, *mapped_argv]
+    command_list = [resolve_dts_executable(), *command_path, *mapped_argv]
     emit_launch_context = "--verbose" in mapped_argv or "-vv" in mapped_argv
     return command_list, host_cwd, child_env, emit_launch_context
 
@@ -2184,83 +2279,93 @@ def signal_process_group(
     process: ManagedProcess,
     signal_number: int,
 ) -> bool:
+    if os.name != "posix" or process.pid <= 0:
+        return False
+    # Both launch paths create a process group with this PID, and the
+    # group can outlive its leader.
     try:
-        process_group = os.getpgid(process.pid)
-    except OSError:
+        os.killpg(process.pid, signal_number)
+    except ProcessLookupError:
         return False
-
-    if process_group <= 0:
-        return False
-
-    try:
-        os.killpg(process_group, signal_number)
-    except OSError:
-        return False
-
+    except PermissionError:
+        if signal_number == 0:
+            return True
+        raise
     return True
 
 
-def request_process_shutdown(  # noqa: C901
+def wait_for_job_shutdown(
+    process: ManagedProcess, timeout: float,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while process.poll() is None or signal_process_group(process, 0):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def request_process_shutdown(
     process: ManagedProcess,
     input_stream: IO[str] | None = None,
     *,
     interrupt_grace: float = PROCESS_WAIT_TIMEOUT_SECONDS,
 ) -> None:
-    if process.poll() is not None:
+    leader_running = process.poll() is None
+    if not leader_running and not signal_process_group(process, 0):
         return
 
-    if input_stream is not None:
+    if input_stream is not None and leader_running:
         with suppress(BrokenPipeError, OSError, ValueError):
             input_stream.write("\x03")
             input_stream.flush()
 
-        deadline = time.monotonic() + PROCESS_INTERRUPT_INPUT_GRACE_SECONDS
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                return
-            time.sleep(0.1)
+        if wait_for_job_shutdown(
+            process, PROCESS_INTERRUPT_INPUT_GRACE_SECONDS,
+        ):
+            return
 
-    if not signal_process_group(process, signal.SIGINT):
-        with suppress(OSError, ValueError):
+    if (
+        not signal_process_group(process, signal.SIGINT)
+        and process.poll() is None
+    ):
+        with suppress(ProcessLookupError, ValueError):
             process.send_signal(signal.SIGINT)
 
-    deadline = time.monotonic() + interrupt_grace
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            return
-        time.sleep(0.1)
-
-    if process.poll() is None and not signal_process_group(
-        process,
-        signal.SIGTERM,
+    if wait_for_job_shutdown(process, interrupt_grace):
+        return
+    if (
+        not signal_process_group(process, signal.SIGTERM)
+        and process.poll() is None
     ):
-        process.terminate()
+        with suppress(ProcessLookupError):
+            process.terminate()
 
-    deadline = time.monotonic() + PROCESS_WAIT_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            return
-        time.sleep(0.1)
-
-    if process.poll() is None:
-        if not signal_process_group(process, signal.SIGKILL):
+    if wait_for_job_shutdown(process, PROCESS_WAIT_TIMEOUT_SECONDS):
+        return
+    group_killed = os.name == "posix" and signal_process_group(
+        process, signal.SIGKILL,
+    )
+    if not group_killed and process.poll() is None:
+        with suppress(ProcessLookupError):
             process.kill()
-        process.wait()
+    process.wait()
 
 
-def watch_for_cancellation(
+def watch_for_cancellation(  # noqa: PLR0913
     process: ManagedProcess,
     cancel_path: Path,
     heartbeat_path: Path,
     input_stream: IO[str] | None,
     *,
+    finished: threading.Event,
     trace_finish_timeout: int | None = None,
 ) -> None:
     interrupt_grace = PROCESS_WAIT_TIMEOUT_SECONDS
     if trace_finish_timeout is not None:
         interrupt_grace = trace_finish_timeout + 5
         input_stream = None
-    while process.poll() is None:
+    while True:
         if cancel_request_is_signaled(cancel_path):
             request_process_shutdown(
                 process, input_stream, interrupt_grace=interrupt_grace,
@@ -2276,7 +2381,9 @@ def watch_for_cancellation(
                 process, input_stream, interrupt_grace=interrupt_grace,
             )
             return
-        time.sleep(REQUEST_CONTROL_POLL_INTERVAL_SECONDS)
+        if finished.is_set():
+            return
+        finished.wait(REQUEST_CONTROL_POLL_INTERVAL_SECONDS)
 
 
 def process_request_file(
@@ -2433,6 +2540,7 @@ def stream_process_output(  # noqa: C901, PLR0912, PLR0913, PLR0915
     request_id: str | None = None,
     cancel_path: Path | None = None,
     heartbeat_path: Path | None = None,
+    client_connection: socket.socket | None = None,
     emit_launch_context: bool = False,
 ) -> None:
     command_list = list(command)
@@ -2478,7 +2586,8 @@ def stream_process_output(  # noqa: C901, PLR0912, PLR0913, PLR0915
         return
 
     cancellation_thread: threading.Thread | None = None
-    if cancel_path is not None:
+    finished = threading.Event()
+    if cancel_path is not None and heartbeat_path is not None:
         trace_finish_timeout: int | None = None
         if HOST_RUNNER_TRACE_OUTPUT_ENV in env:
             trace_finish_timeout = TRACE_FINALIZE_TIMEOUT_SECONDS
@@ -2487,7 +2596,10 @@ def stream_process_output(  # noqa: C901, PLR0912, PLR0913, PLR0915
         cancellation_thread = threading.Thread(
             target=watch_for_cancellation,
             args=(process, cancel_path, heartbeat_path, stdin_stream),
-            kwargs={"trace_finish_timeout": trace_finish_timeout},
+            kwargs={
+                "finished": finished,
+                "trace_finish_timeout": trace_finish_timeout,
+            },
             daemon=True,
             name=f"host-runner-cancel-{process.pid}",
         )
@@ -2507,29 +2619,38 @@ def stream_process_output(  # noqa: C901, PLR0912, PLR0913, PLR0915
         )
         input_thread.start()
 
+    output_eof = False
     try:
         while True:
-            if not stream_has_data_ready(
+            if client_connection is not None and http_client_disconnected(
+                client_connection,
+            ):
+                request_process_shutdown(process)
+                return
+            if not output_eof and stream_has_data_ready(
                 stdout_stream,
                 timeout=REQUEST_CONTROL_POLL_INTERVAL_SECONDS,
             ):
-                if process.poll() is not None:
-                    break
-                continue
-            segment = read_stream_segment(stdout_stream)
-            if not segment:
-                if process.poll() is not None:
-                    break
+                segment = read_stream_segment(stdout_stream)
+                if segment:
+                    write_encoded(wfile, segment)
+                    wfile.flush()
+                    continue
+                output_eof = True
+            if process.poll() is not None:
                 break
-            write_encoded(wfile, segment)
-            wfile.flush()
-    except BrokenPipeError:
+            if output_eof:
+                time.sleep(REQUEST_CONTROL_POLL_INTERVAL_SECONDS)
+    except ConnectionError:
+        if client_connection is None:
+            raise
         request_process_shutdown(process)
         return
     finally:
-        stdout_stream.close()
         if cancellation_thread is not None:
-            cancellation_thread.join(timeout=0.2)
+            finished.set()
+            cancellation_thread.join()
+        stdout_stream.close()
         if input_thread is not None:
             input_thread.join(timeout=0.2)
         if stdin_stream is not None:
@@ -2538,8 +2659,12 @@ def stream_process_output(  # noqa: C901, PLR0912, PLR0913, PLR0915
 
     return_code = process.wait()
     exit_code_message = f"{HOST_RUNNER_EXIT_CODE_PREFIX}{return_code}\n"
-    write_encoded(wfile, exit_code_message)
-    wfile.flush()
+    try:
+        write_encoded(wfile, exit_code_message)
+        wfile.flush()
+    except ConnectionError:
+        if client_connection is None:
+            raise
 
 
 def make_handler(
@@ -2610,6 +2735,7 @@ def make_handler(
                 host_cwd,
                 child_env,
                 self.wfile,
+                client_connection=self.connection,
                 emit_launch_context=emit_launch_context,
             )
 
@@ -2728,8 +2854,6 @@ def main() -> int:
     is_loopback_listener = args.listen_host in LOOPBACK_LISTEN_HOSTS
     if args.token is None and not is_loopback_listener:
         raise ListenerConfigurationError
-
-    args.dts_executable = resolve_dts_executable()
 
     if args.requests_dir is not None:
         requests_dir_path = Path(args.requests_dir)

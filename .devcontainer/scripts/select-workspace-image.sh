@@ -360,7 +360,8 @@ for value in sys.argv[3:]:
     digest.update(b"\0")
     digest.update(value.encode("utf-8"))
 print(digest.hexdigest())
-  ' "$host_runner_script" "$host_runner_bootstrap_script" "$host_root" "$container_root"
+  ' "$host_runner_script" "$host_runner_bootstrap_script" "$host_root" "$container_root" \
+    "${DTS_HOST_RUNNER_UNITY_OUTPUT_ROOT-}"
 }
 
 read_recorded_host_runner_version() {
