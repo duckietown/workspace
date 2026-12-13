@@ -81,10 +81,17 @@ UNITY_DEVEL_COMMANDS = (
     ("matrix", "devel", "check"),
     ("matrix", "devel", "build"),
 )
+ML_ACCELERATOR_COMMANDS = (
+    ("ml", "smoke"),
+    ("ml", "test"),
+    ("ml", "benchmark"),
+)
 ALLOWED_DELEGATED_DTS_COMMANDS = (
     ("matrix", "run"),
     ("matrix", "capture"),
     *UNITY_DEVEL_COMMANDS,
+    *ML_ACCELERATOR_COMMANDS,
+    ("ml", "view"),
     ("init_sd_card",),
     ("sd_card", "init"),
     ("sd_card", "update"),
@@ -117,13 +124,14 @@ COUNTRY_CODE_PATTERN = re.compile(r"^[A-Za-z]{2}$")
 INIT_SD_CARD_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 INIT_SD_CARD_DEVICE_PATTERN = re.compile(r"^/dev/[A-Za-z0-9._-]+$")
 SINGLE_LINE_TEXT_PATTERN = re.compile(r"^[^\x00\r\n]+$")
-VIEWER_BOOLEAN_ARGS = {
+ML_ALGORITHM_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
+VIEWER_FRONTEND_BOOLEAN_ARGS = {
     "--enable-hardware-acceleration",
     "--fullscreen",
-    "--no-pull",
     "--on-top",
     "--verbose",
 }
+VIEWER_BOOLEAN_ARGS = {*VIEWER_FRONTEND_BOOLEAN_ARGS, "--no-pull"}
 INIT_SD_CARD_BOOLEAN_ARGS = {
     "--experimental",
     "--help",
@@ -1890,6 +1898,66 @@ def unity_devel_command(
     ]
 
 
+def sanitize_ml_workload_argv(
+    command: tuple[str, ...],
+    argv: list[str],
+) -> list[str]:
+    if delegated_command_key(command) == ("ml", "view"):
+        flags = argv[1:]
+        if flags[-2:-1] == ["--os-family"]:
+            os_family = flags[-1]
+            flags = flags[:-2]
+            if (
+                os_family not in {"linux", "macos", "windows"}
+                or "--browser" in flags
+            ):
+                message = (
+                    "ML Viewer --os-family must be linux, macos or windows, "
+                    "and cannot be used with --browser."
+                )
+                raise delegated_argument_error(message)
+        allowed = VIEWER_FRONTEND_BOOLEAN_ARGS | {"--browser", "--no-wait"}
+        unique = set(flags)
+        if (
+            argv[:1] == ["--frontend"]
+            and len(unique) == len(flags)
+            and unique <= allowed
+        ):
+            return argv
+        message = (
+            "Only the ML Viewer frontend can run on the host, "
+            "without an artifact path or backend options."
+        )
+        raise delegated_argument_error(message)
+    options = argv
+    if command == ("ml", "benchmark") and options[-2:] == ["--output", "-"]:
+        options = options[:-2]
+    if options[-1:] == ["--verbose"]:
+        options = options[:-1]
+    match command, options:
+        case (
+            ("ml", "smoke" | "test" | "benchmark"),
+            ["--device", "cuda" | "mps" | "xpu"],
+        ):
+            return argv
+        case (
+            ("ml", "benchmark"),
+            ["--compare", "--device", "cuda" | "mps" | "xpu"],
+        ):
+            return argv
+        case (
+            ("ml", "test" | "benchmark"),
+            [algorithm, "--device", "cuda" | "mps" | "xpu"],
+        ) if ML_ALGORITHM_PATTERN.fullmatch(algorithm):
+            return argv
+    message = (
+        "Only ML smoke, test and Gymnasium benchmark workloads can be "
+        "delegated with --device cuda, mps or xpu. A delegated benchmark "
+        "can use '--output -', not a host file path."
+    )
+    raise delegated_argument_error(message)
+
+
 def sanitize_delegated_command_argv(
     command: tuple[str, ...],
     argv: list[str],
@@ -1899,6 +1967,8 @@ def sanitize_delegated_command_argv(
     host_root: str,
 ) -> list[str]:
     command_key = delegated_command_key(command)
+    if command_key[:1] == ("ml",):
+        return sanitize_ml_workload_argv(command, argv)
     if command_key == ("matrix", "capture"):
         return sanitize_matrix_capture_argv(command, argv)
     if command_key == ("matrix", "run"):
@@ -1909,9 +1979,7 @@ def sanitize_delegated_command_argv(
             container_root=container_root,
             host_root=host_root,
         )
-    if command_key == ("init_sd_card",):
-        return sanitize_init_sd_card_argv(command, argv)
-    if command_key == ("sd_card", "init"):
+    if command_key in (("init_sd_card",), ("sd_card", "init")):
         return sanitize_init_sd_card_argv(
             command,
             argv,
@@ -2087,6 +2155,47 @@ def prepare_trace_output(
     return str(artifact_directory / "renderer.trace")
 
 
+def resolve_ml_checkout(
+    host_root: Path,
+    configured: str | None,
+    subcommand: str,
+) -> str:
+    job = f"dts ml {subcommand}"
+    if configured:
+        checkout = (host_root / Path(configured).expanduser()).resolve()
+    else:
+        checkout = (host_root / "duckietown-shell-commands").resolve()
+        ensure_path_is_within_host_root(job, checkout, host_root)
+    command = (checkout / "ml" / subcommand / "command.py").resolve()
+    ensure_path_is_within_host_root(job, command, checkout)
+    if not command.is_file():
+        message = f"Host command checkout {checkout} lacks {job}."
+        raise delegated_argument_error(message)
+    return str(checkout)
+
+
+def resolve_delegated_context(
+    command_key: tuple[str, ...],
+    cwd: str,
+    forwarded_env: dict[str, object],
+    config: argparse.Namespace,
+) -> tuple[str, dict[str, str]]:
+    accelerator_workload = command_key in ML_ACCELERATOR_COMMANDS
+    if accelerator_workload:
+        # Use the runner's own directory and command checkout.
+        cwd = config.container_root
+        forwarded_env = {}
+    host_cwd = map_container_path(cwd, config.container_root, config.host_root)
+    if not Path(host_cwd).is_dir():
+        raise HostWorkingDirectoryError(host_cwd)
+    child_env = build_child_environment(forwarded_env)
+    if accelerator_workload:
+        child_env["DTSHELL_COMMANDS"] = resolve_ml_checkout(
+            Path(host_cwd), child_env.get("DTSHELL_COMMANDS"), command_key[1],
+        )
+    return host_cwd, child_env
+
+
 def parse_request_payload(
     payload: object,
     config: argparse.Namespace,
@@ -2123,16 +2232,14 @@ def parse_request_payload(
 
     command_path = validate_delegated_command_path(command)
     command_key = delegated_command_key(command_path)
-    child_env = build_child_environment(forwarded_env)
     if command_key in UNITY_DEVEL_COMMANDS:
+        child_env = build_child_environment(forwarded_env)
         command_list = unity_devel_command(command_path, argv, cwd)
         return command_list, config.host_root, child_env, False
 
-    host_cwd = map_container_path(cwd, config.container_root, config.host_root)
-    host_cwd_path = Path(host_cwd)
-    if not host_cwd_path.is_dir():
-        raise HostWorkingDirectoryError(host_cwd)
-
+    host_cwd, child_env = resolve_delegated_context(
+        command_key, cwd, forwarded_env, config,
+    )
     mapped_argv = sanitize_delegated_command_argv(
         command_path,
         argv,
@@ -2140,14 +2247,11 @@ def parse_request_payload(
         container_root=config.container_root,
         host_root=config.host_root,
     )
-    if delegated_command_key(command_path) == ("matrix", "capture"):
+    if command_key == ("matrix", "capture"):
         child_env[HOST_RUNNER_CAPTURE_OUTPUT_ENV] = prepare_capture_output(
             mapped_argv, config, request_id,
         )
-    if (
-        delegated_command_key(command_path) == ("matrix", "run")
-        and "--trace" in mapped_argv
-    ):
+    if command_key == ("matrix", "run") and "--trace" in mapped_argv:
         child_env[HOST_RUNNER_TRACE_OUTPUT_ENV] = prepare_trace_output(
             mapped_argv, config, request_id,
         )
